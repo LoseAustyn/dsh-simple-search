@@ -1,7 +1,7 @@
 # Simple Search（简单搜索）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Supported DSH versions: 0.2.2-rc.2+](https://img.shields.io/badge/DSH-0.2.2--rc.2%2B-4d6bfe)](https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions)
+[![Supported DSH versions: 0.3.0-rc.2+](https://img.shields.io/badge/DSH-0.3.0--rc.2%2B-4d6bfe)](https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions)
 [![Open Plugin Market](https://img.shields.io/endpoint?url=https%3A%2F%2Fdshopen.org%2Fbadge%2Fdsh-simple-search.json%3Flang%3Den)](https://dshopen.org/plugins/dsh-simple-search/)
 
 [简体中文](README.md)
@@ -29,7 +29,7 @@ Panel shortcuts are active only while the dialog is open, leaving `Shift+Enter` 
 
 ## Installation
 
-This plugin has zero runtime dependencies — no `npm install` is needed.
+This plugin has zero runtime dependencies — no `npm install` is needed. It requires DSH `^0.3.0-rc.2` and Node.js `^24.22.3` or `>=26.13.1`.
 
 - **Open Plugin Market**: Follow the install instructions on the [DSH Open Plugin Market](https://dshopen.org/plugins/dsh-simple-search/).
 - **From a local checkout**: Clone or download this repository, then either pick the `simple-search` folder under **Plugins → Add plugin** in DSH Web, or run:
@@ -61,7 +61,7 @@ Under **Plugins → Simple Search** → *Appearance*, choose **Light**, **Dark**
 
 The plugin registers three read-only local routes: `/dsh-simple-search/version`, `/dsh-simple-search/search`, and `/dsh-simple-search/conversation`.
 
-- **Fail-closed authentication**: Every route sits behind DSH's `connection` auth and same-origin checks, requiring the browser page's own auth cookie. If the host `connection` service is missing or unable to verify requests, the plugin refuses to mount or responds with `503 auth-unavailable` rather than serving workspace content unauthenticated.
+- **Fail-closed authentication**: All three routes declare DSH WebServer `auth: 'required'`, delegating Host/Origin, cross-site, and credential checks to the host's `connection` service. The handler checks for an admitted `owner` Peer before checking GET, failing closed when no Peer is present or the caller is not the owner. If `connection` is unavailable, the plugin refuses to mount rather than serving workspace content unauthenticated.
 - **Scoped access**: File searches are restricted to registered workspaces or the calling session's working directory. Conversation content is read strictly through the host's `sessionQuery` service rather than opening session log files directly.
 
 See [docs/SECURITY.md](docs/SECURITY.md) for the full threat model and rejection matrix.
@@ -70,24 +70,24 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the full threat model and rejection
 
 | Path | Purpose |
 |---|---|
-| `index.js` | Node host entry: read-only routes, origin/auth checks, workspace root resolution |
+| `index.js` | Node host entry: read-only route declarations, owner/GET guard, workspace root resolution |
 | `search.js` | File search core: ripgrep runner, fallback walker, exclusion list, matcher & file ranking |
 | `conversation.js` | Conversation search core: visible-message extraction, thinking/tool filtering, snippet generation |
 | `client.js` | Browser entry: search dialog, double-`Shift` listener, scope switching, `@` mentions, appearance card |
-| `tests/*.test.mjs` | `node:test` suites covering search, conversation extraction, route auth, and client behavior |
-| `scripts/verify-auth-fence.mjs` | 6-scenario loopback HTTP auth check against a throwaway local server (no running DSH needed) |
+| `tests/*.test.mjs` | `node:test` suites covering search, conversation extraction, route admission, and client behavior |
+| `scripts/verify-auth-fence.mjs` | 6-scenario route-admission and guard check against a throwaway local HTTP server (no running DSH needed) |
 
 Run the full check suite (also used in CI):
 
 ```sh
-npm run check        # syntax check + unit tests + 6 auth scenarios + npm pack dry-run
+npm run check        # syntax check + unit tests + route check + npm pack dry-run
 npm test             # unit tests only
-npm run check:auth   # loopback HTTP auth-fence scenarios (expects 6/6)
+npm run check:auth   # loopback HTTP route-admission scenarios (expects 6/6)
 ```
 
 Reloading changes locally:
 
 - **Client (`client.js`)**: Refresh the browser page to pick up edits.
-- **Host (`index.js`, `search.js`, `conversation.js`)**: Node caches `link:`-installed ESM modules by real path, so an in-place reinstall won't reload host code. Restart DSH or reinstall from a renamed directory (note that **This chat** requires `/dsh-simple-search/conversation` on the host and will report route-not-found until the host reloads).
+- **Host (`index.js`, `search.js`, `conversation.js`, or manifest)**: Reload the plugin in DSH Web or restart DSH to pick up server-side changes. To verify, request `/dsh-simple-search/version` from a signed-in page and confirm the version JSON (an unauthenticated `curl` returning `401` only shows the route is registered on the host).
 
 See [docs/](docs/) ([ARCHITECTURE.md](docs/ARCHITECTURE.md), [DEVELOPMENT.md](docs/DEVELOPMENT.md), [decisions/](docs/decisions/)) for architecture notes, reload rules, and ADRs, and [AGENTS.md](AGENTS.md) for agent-oriented contributor guidelines.

@@ -1,6 +1,6 @@
 {
   "name": "dsh-simple-search",
-  "version": "1.4.0",
+  "version": "2.0.0",
   "private": true,
   "description": "Simple Search: JetBrains-style double-Shift search over workspace file names and text, session titles across workspaces, and the current conversation.",
   "license": "MIT",
@@ -10,7 +10,8 @@
   },
   "type": "module",
   "engines": {
-    "dsh": ">=0.2.2-rc.2 <0.3.0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.3.0-rc.2"
   },
   "exports": {
     ".": "./index.js",

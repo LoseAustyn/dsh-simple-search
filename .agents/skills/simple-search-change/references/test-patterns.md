@@ -24,15 +24,21 @@ try {
 通过 `apply()` 配合 `fakeContext` 捕获路由 handler 并直接调用：
 
 ```js
-const { ctx, routes } = fakeContext({
+const { ctx, routes, registrations } = fakeContext({
   workspaceRegistry: { list: () => [{ path: root, updatedAt: new Date().toISOString() }] },
 })
 apply(ctx)
-const { status, body } = await call(routes.get('/dsh-simple-search/search'), '/dsh-simple-search/search?q=needle')
+assert.equal(registrations.find(route => route.path === '/dsh-simple-search/search').auth, 'required')
+const { status, body } = await call(
+  routes.get('/dsh-simple-search/search'),
+  '/dsh-simple-search/search?q=needle',
+  undefined,
+  { peer: { principal: { kind: 'owner' } } },
+)
 assert.equal(status, 200)
 ```
 
-适用场景：鉴权拦截、目录解析、统一响应格式与错误码映射。不要在单测里监听端口，真实 HTTP 场景统一写在 `scripts/verify-auth-fence.mjs`。
+`call` 默认传入 owner Peer；测试缺 Peer、非 owner、非 GET 时通过 `options.peer` / `options.method` 覆盖。适用场景：路由 `auth:'required'` 声明、owner/GET 防线、目录解析、统一响应格式与错误码映射。不要在单测里监听端口，真实 HTTP 场景统一写在 `scripts/verify-auth-fence.mjs`。
 
 ## 3. 浏览器端（`tests/client.test.mjs`）
 

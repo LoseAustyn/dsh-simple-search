@@ -45,7 +45,7 @@ npm run check
 ## 4. 补充测试
 
 - 搜索与会话核心 → `tests/search.test.mjs` / `tests/conversation.test.mjs`；路由与鉴权 → `tests/route.test.mjs`；浏览器端 → `tests/client.test.mjs`。
-- 需要真实本地 HTTP 服务的鉴权测试只加在 `scripts/verify-auth-fence.mjs`，不要在单元测试里监听端口。
+- 需要真实本地 HTTP 服务的路由准入/防护测试只加在 `scripts/verify-auth-fence.mjs`，不要在单元测试里监听端口。
 - 写完新测试后，先确认它在代码修复前会失败（修之前跑一次，或临时回退断言验证）。
 - 新增测试文件需加入 `package.json` 的 `test` 脚本。
 - 测试风格遵循 `../../../tests/AGENTS.md`，不引入 jsdom、Playwright 或网络请求。
@@ -54,12 +54,12 @@ npm run check
 
 | 改动文件 | 生效方式 | 验证手段 |
 |---|---|---|
-| `index.js` / `search.js` / `conversation.js` | 重启宿主，或改目录名重新安装 | `/dsh-simple-search/version` 的版本号或 `pid` 变化；`npm run check:auth` |
-| `client.js` | 刷新页面（`dev:web` 运行时支持热替换） | 双击 `Shift`、范围切换、`Alt+Enter` 引用与外观卡 |
-| 清单 / locale / 图标 | 重新安装 bundle 并刷新页面 | `install_bundle` 返回 `applied` 且 `warnings=[]`；检查插件页 |
+| `index.js` / `search.js` / `conversation.js` | 调用 `plugin_manager set_plugin`（`target: include:simple-search`, `enabled: true`）触发重载；`restart-required` 时按 `nextStep` 最小重启宿主 | 刷新后在已登录页面请求 `/dsh-simple-search/version` 为 200 JSON；未认证 `curl` 为宿主 401；`npm run check:auth` |
+| `client.js` | 刷新页面（未运行 `dev:web` 时不依赖热替换） | 双击 `Shift`、范围切换、`Alt+Enter` 引用与外观卡 |
+| 清单 / locale / 图标 | 通过 `set_plugin` 重载（首次安装用 `install_bundle`）并刷新页面 | `application=applied` 且 `warnings=[]`；检查插件页 |
 | 测试 / 脚本 | 无需重载 | 运行对应命令 |
 
-服务端代码改完后，单测通过不代表运行中的页面已经生效，必须通过 `/version` 确认或重启宿主。
+服务端代码改完后，单测通过不代表运行中的页面已经生效，必须通过 `set_plugin` 重载并确认已登录页面的 `/version` 或实际搜索请求。
 
 ## 6. 最终检查与汇报
 
@@ -67,13 +67,13 @@ npm run check
 npm run check
 ```
 
-涉及安装变动时，使用 `plugin_manager` 的 `install_bundle` 安装后确认 `application=applied` 且 `warnings=[]`；若当前环境没有该工具，明确注明「未做安装验证」。
+涉及安装/重载变动时：首次安装用 `plugin_manager` 的 `install_bundle`，已安装的本地插件用 `set_plugin`（`enabled: true`）触发重载；确认返回 `application=applied` 且 `warnings=[]`，若返回 `restart-required` 则按 `nextStep` 处理。若当前环境没有该工具，明确注明「未做安装验证」。
 
 汇报固定包含三段：
 
 ```text
 已修改：  改动的文件与行为说明
-已验证：  npm run check、单测、鉴权 6/6、安装或 /version 检查结果
+已验证：  npm run check、单测、路由准入检查 6/6、重载或 /version 检查结果
 待确认：  浏览器交互、视觉样式或真实安装效果（需用户亲自确认）
 ```
 

@@ -7,6 +7,40 @@ how the project is developed.
 
 [简体中文](CHANGELOG.md)
 
+## [2.0.0] - 2026-12-15
+
+### Compatibility (breaking)
+
+- **DSH 0.3.0-rc.2 support**: `engines.dsh` is now `^0.3.0-rc.2` and
+  `engines.node` requires `^24.22.3 || >=26.13.1`. DSH 0.2.x is no longer
+  supported (stay on `v1.4.0` for DSH 0.2.x).
+- **Route authentication migrated to host admission**: DSH 0.3 removed
+  `connection.requestRejection`. All three routes now declare WebServer
+  `auth: 'required'` so the host's `connection` service handles Host/Origin,
+  cross-site, and credential checks (returning plain-text 401/403/503 before the
+  handler runs). The handler accepts only GET requests from an admitted owner
+  `Peer` (`503 auth-unavailable` when missing a Peer, `403 forbidden` for
+  non-owner Peers or non-GET requests).
+
+### Changed
+
+- Removed the plugin's duplicate Host/Origin fence now owned by the host.
+- The handler now checks admitted Peer existence → owner identity → GET method in that order: an unadmitted POST still receives `503 auth-unavailable` first, without exposing the read-only method policy.
+- Refined conversation-search failure mapping: timeouts and aborted
+  observations map to `504 timeout`, and unavailable session storage maps to
+  `503 unavailable`.
+- Conversation events are now read through the non-deprecated
+  `observation.data.readEvents(0, cursor + 1)`; the extraction cache is keyed
+  by the observed `cursor`, removing the dependency on deprecated
+  `SessionObservation.events`.
+- Search results now use DSH's code-font token `--ds-font-family-code` instead
+  of the nonexistent `--dsw-font-family-mono`.
+- Route tests now cover missing Peer, non-owner and non-GET cases on all three
+  routes, and `scripts/verify-auth-fence.mjs` also verifies that the registered
+  route set matches the expected routes.
+- The CI matrix now covers Node `^24.22.3` and Node 26; security docs, ADR 0007
+  and development guidance were updated accordingly.
+
 ## [1.4.0] - 2026-11-23
 
 ### Added

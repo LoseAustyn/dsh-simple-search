@@ -1,6 +1,6 @@
 /**
- * Host half of the simple-search bundle: three loopback routes the browser half
- * calls.
+ * Host half of the simple-search bundle: three read-only routes the browser
+ * half calls.
  *
  *  GET /dsh-simple-search/version       — self-check: which code is loaded.
  *  GET /dsh-simple-search/search        — full-text search over one workspace.
@@ -18,12 +18,12 @@
  * recently updated registered Workspace. A request that names no usable
  * directory is refused instead of silently searching the host's own cwd.
  *
- * Every handler sits behind a browser-trust fence: loopback/`trustedHosts`
- * Host, no cross-site Origin, and an authenticated browser session proven by
- * `connection.requestRejection`. The fence fails closed: a deployment without
- * the Connection service (or without its `requestRejection` capability) cannot
- * prove who is calling, so the routes answer 503 and never serve workspace
- * text. The route is read-only.
+ * Every route declares DSH WebServer `auth: 'required'`, so the host's
+ * Connection service checks Host/Origin, refuses cross-site requests, and
+ * authenticates the caller before a handler runs. The admitted Peer
+ * is then checked for the owner principal; a handler reached without a Peer
+ * answers 503 `auth-unavailable` instead of serving workspace text. All routes
+ * are read-only GET endpoints.
  */
 
 import fsp from 'node:fs/promises'
@@ -48,9 +48,11 @@ const CONVERSATION_TIMEOUT_MS = 8_000
 const CONVERSATION_CACHE_SIZE = 3
 /**
  * Extraction cache keyed by Session id and the log cursor it was built from.
- * Re-observing an unchanged live Session is cheap, but re-extracting every
- * message on each keystroke is not; the cursor invalidates it on append.
- * @type {Map<string, {cursor: number, length: number, extracted: object}>}
+ * The cursor is the last observed seq, which identifies the observed prefix
+ * because Session logs are append-only. Re-observing an unchanged live Session
+ * is cheap, but re-extracting every message on each keystroke is not; the
+ * cursor invalidates the entry on append.
+ * @type {Map<string, {cursor: number, extracted: object}>}
  */
 const conversationCache = new Map()
 
@@ -58,9 +60,11 @@ const conversationCache = new Map()
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/
 
 /**
- * Services required before mounting. `connection` is mandatory, not optional:
- * it is the host's only source of caller identity, so mounting without it would
- * expose workspace file contents to unauthenticated callers.
+ * Services required before mounting. `webServer` supplies route registration.
+ * `connection` is an intentional implicit dependency: WebServer's `required`
+ * route admission depends on Connection's authorization listener, so removing
+ * it would leave protected routes unservable. The plugin does not read
+ * `ctx.get('connection')` directly; do not drop it as unused.
  */
 export const inject = ['webServer', 'connection']
 
@@ -73,65 +77,6 @@ function sendJson(res, status, body) {
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.setHeader('cache-control', 'no-store')
   res.end(JSON.stringify(body))
-}
-
-/**
- * Browser-trust fence shared by every route (same rules as the shipped local
- * routes): loopback or an explicitly trusted authority, same-origin browser
- * metadata, and the Connection service's authentication of the caller. The
- * fence is fail-closed: when the Connection service is absent or cannot reject
- * requests, the route answers 503 instead of serving workspace text.
- * @param {import('node:http').IncomingMessage} req - incoming request.
- * @param {import('@deepseek-ai/cordis').Context} ctx - host context.
- * @returns {number|null} rejection status, or null when the request may pass.
- */
-function fence(req, ctx) {
-  const loopback = (hostname) => {
-    const host = String(hostname ?? '').toLowerCase().replace(/^\[/u, '').replace(/\]$/u, '')
-    if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return true
-    const parts = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host)
-    return parts !== null && Number(parts[1]) === 127 && [parts[2], parts[3], parts[4]].every((value) => Number(value) <= 255)
-  }
-  try {
-    const headers = req.headers ?? {}
-    let hostUrl
-    try {
-      hostUrl = new URL(`http://${String(headers.host ?? '')}`)
-    } catch {
-      return 403
-    }
-    if (String(headers['sec-fetch-site'] ?? '').toLowerCase() === 'cross-site') return 403
-    const origin = headers.origin
-    if (typeof origin === 'string' && origin !== '' && origin !== 'null') {
-      let originUrl
-      try {
-        originUrl = new URL(origin)
-      } catch {
-        return 403
-      }
-      if (originUrl.host.toLowerCase() !== hostUrl.host.toLowerCase()) return 403
-    }
-    const connection = ctx.get('connection')
-    if (connection === undefined || connection === null
-      || typeof connection.requestRejection !== 'function') {
-      // Fail closed: without the host's authentication service there is no way
-      // to distinguish the owner's browser from an unauthenticated caller, and
-      // this route hands out file contents.
-      return AUTH_UNAVAILABLE
-    }
-    try {
-      const rejection = connection.requestRejection(req)
-      if (rejection !== undefined && rejection !== null && rejection !== false) {
-        return typeof rejection === 'number' ? rejection : 403
-      }
-    } catch {
-      return 403
-    }
-    if (String(req.method ?? 'GET').toUpperCase() !== 'GET' && !loopback(hostUrl.hostname)) return 403
-    return null
-  } catch {
-    return 403
-  }
 }
 
 /**
@@ -275,12 +220,11 @@ async function handleSearch(ctx, req, res) {
  * Remember one extracted conversation, evicting the oldest entry.
  * @param {string} sessionId - validated Session id.
  * @param {number} cursor - log cursor the extraction was built from.
- * @param {number} length - event count paired with the cursor.
  * @param {object} extracted - `conversationDocuments` output.
  */
-function rememberConversation(sessionId, cursor, length, extracted) {
+function rememberConversation(sessionId, cursor, extracted) {
   conversationCache.delete(sessionId)
-  conversationCache.set(sessionId, { cursor, length, extracted })
+  conversationCache.set(sessionId, { cursor, extracted })
   while (conversationCache.size > CONVERSATION_CACHE_SIZE) {
     conversationCache.delete(conversationCache.keys().next().value)
   }
@@ -288,7 +232,7 @@ function rememberConversation(sessionId, cursor, length, extracted) {
 
 /**
  * Map an observation failure onto a stable route error.
- * @param {unknown} error - thrown by `sessionQuery.observeSession`.
+ * @param {unknown} error - thrown by `sessionQuery.observeSession` or `observation.data.readEvents`.
  * @returns {SearchError} route error.
  */
 function conversationFailure(error) {
@@ -298,6 +242,9 @@ function conversationFailure(error) {
   }
   if (code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
     return new SearchError('not-found', '会话不存在或尚未落盘')
+  }
+  if (code === 'SESSION_QUERY_PERSISTENCE_FAILED') {
+    return new SearchError('unavailable', '宿主会话存储不可用，暂时无法搜索会话内容')
   }
   return new SearchError('internal', String(error?.message ?? error))
 }
@@ -340,12 +287,25 @@ async function handleConversation(ctx, req, res) {
   }
 
   try {
-    const events = Array.isArray(observation.events) ? observation.events : []
     const cursor = Number(observation.cursor ?? -1)
     const cached = conversationCache.get(sessionId)
-    const fresh = cached !== undefined && cached.cursor === cursor && cached.length === events.length
-    const extracted = fresh ? cached.extracted : conversationDocuments(events)
-    if (!fresh) rememberConversation(sessionId, cursor, events.length, extracted)
+    let extracted
+    if (cached !== undefined && cached.cursor === cursor) {
+      extracted = cached.extracted
+    } else {
+      const data = observation.data
+      if (data === undefined || data === null || typeof data.readEvents !== 'function') {
+        throw new SearchError('unavailable', '宿主会话观察不支持事件读取')
+      }
+      let events
+      try {
+        events = await data.readEvents(0, cursor + 1)
+      } catch (error) {
+        throw conversationFailure(error)
+      }
+      extracted = conversationDocuments(events)
+      rememberConversation(sessionId, cursor, extracted)
+    }
     const result = matchConversation(extracted, {
       query,
       regex: url.searchParams.get('regex') === '1',
@@ -373,14 +333,21 @@ async function handleConversation(ctx, req, res) {
  * @param {import('@deepseek-ai/cordis').Context} ctx - host context.
  */
 export function apply(ctx) {
-  const guard = (handler) => async (req, res) => {
-    const rejection = fence(req, ctx)
-    if (rejection !== null) {
-      if (rejection === AUTH_UNAVAILABLE) {
-        fail(res, AUTH_UNAVAILABLE, 'auth-unavailable', '宿主认证不可用，已拒绝访问')
-        return
-      }
-      fail(res, rejection, 'forbidden', '请求被信任栅栏拒绝')
+  const guard = (handler) => async (req, res, peer) => {
+    // WebServer admission runs before this handler. These checks are the
+    // fail-closed backstop for a misconfigured route or a direct handler call.
+    // Peer/owner checks come first so an unadmitted caller learns nothing about
+    // route behavior, including the method policy.
+    if (peer === undefined || peer === null) {
+      fail(res, AUTH_UNAVAILABLE, 'auth-unavailable', '宿主认证不可用，已拒绝访问')
+      return
+    }
+    if (peer.principal?.kind !== 'owner') {
+      fail(res, 403, 'forbidden', '只有所有者可以访问搜索路由')
+      return
+    }
+    if (String(req.method ?? 'GET').toUpperCase() !== 'GET') {
+      fail(res, 403, 'forbidden', '只读路由仅支持 GET 请求')
       return
     }
     try {
@@ -404,6 +371,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_VERSION,
+    auth: 'required',
     handler: guard((req, res) => {
       ok(res, {
         plugin: name,
@@ -417,12 +385,14 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_SEARCH,
+    auth: 'required',
     handler: guard((req, res) => handleSearch(ctx, req, res)),
   }), 'dsh-simple-search: search route')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_CONVERSATION,
+    auth: 'required',
     handler: guard((req, res) => handleConversation(ctx, req, res)),
   }), 'dsh-simple-search: conversation route')
 }

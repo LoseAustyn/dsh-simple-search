@@ -1,7 +1,8 @@
 /**
- * Route-level tests for the host half: the trust fence, root resolution and
- * the search envelope, driven through `apply()` with a fake web server so no
- * HTTP listener or browser session is involved.
+ * Route-level tests for the host half: route admission declarations, owner
+ * Peer enforcement, root resolution and the search envelope, driven through
+ * `apply()` with a fake web server so no HTTP listener or browser session is
+ * involved.
  */
 
 import assert from 'node:assert/strict'
@@ -9,18 +10,30 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import nodePath from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { apply } from '../index.js'
+import { apply, inject } from '../index.js'
+
+/** Admitted browser/API Peer shape the host hands to a protected route. */
+const OWNER_PEER = { principal: { kind: 'owner' } }
+
+/** Every protected route path with a representative request URL. */
+const PROTECTED_ROUTES = [
+  ['/dsh-simple-search/version', '/dsh-simple-search/version'],
+  ['/dsh-simple-search/search', '/dsh-simple-search/search?q=needle'],
+  ['/dsh-simple-search/conversation', '/dsh-simple-search/conversation?sessionId=session-route&q=needle'],
+]
 
 /**
  * Build a context sufficient for `apply`.
  * @param {Record<string, unknown>} services - service overrides.
- * @returns {{ctx: object, routes: Map<string, Function>}} fake context and captured handlers.
+ * @returns {{ctx: object, routes: Map<string, Function>, registrations: object[]}} fake context, captured handlers, and route definitions.
  */
 function fakeContext(services) {
   const routes = new Map()
+  const registrations = []
   const ctx = {
     webServer: {
       register(route) {
+        registrations.push(route)
         routes.set(route.path, route.handler)
         return () => { routes.delete(route.path) }
       },
@@ -29,14 +42,10 @@ function fakeContext(services) {
       return callback()
     },
     get(name) {
-      if (Object.hasOwn(services, name)) return services[name]
-      // Routes are mounted only with Connection present; an authenticated
-      // default keeps the fence out of the way of the search assertions.
-      if (name === 'connection') return { requestRejection: () => undefined }
-      return undefined
+      return Object.hasOwn(services, name) ? services[name] : undefined
     },
   }
-  return { ctx, routes }
+  return { ctx, routes, registrations }
 }
 
 /**
@@ -44,10 +53,11 @@ function fakeContext(services) {
  * @param {Function} handler - route handler.
  * @param {string} url - request URL with query.
  * @param {Record<string, string>} headers - request headers.
+ * @param {{method?: string, peer?: unknown}} [options] - request method and admitted Peer.
  * @returns {Promise<{status: number, body: any}>} parsed response.
  */
-async function call(handler, url, headers = { host: '127.0.0.1:3080' }) {
-  const request = { url, method: 'GET', headers }
+async function call(handler, url, headers = { host: '127.0.0.1:3080' }, options = {}) {
+  const request = { url, method: options.method ?? 'GET', headers }
   const response = {
     statusCode: 0,
     headers: {},
@@ -59,23 +69,26 @@ async function call(handler, url, headers = { host: '127.0.0.1:3080' }) {
       this.writableEnded = true
     },
   }
-  await handler(request, response)
+  const peer = Object.hasOwn(options, 'peer') ? options.peer : OWNER_PEER
+  await handler(request, response, peer)
   return { status: response.statusCode, body: JSON.parse(response.body) }
 }
 
 describe('simple-search routes', () => {
   let root
   let routes
+  let registrations
   before(async () => {
     root = await fsp.mkdtemp(nodePath.join(os.tmpdir(), 'ss-route-'))
     await fsp.mkdir(nodePath.join(root, 'src'), { recursive: true })
     await fsp.writeFile(nodePath.join(root, 'src', 'a.ts'), 'alpha\nconst needle = 1\n')
     await fsp.writeFile(nodePath.join(root, 'needle.txt'), 'needle content\n')
-    const { ctx, routes: captured } = fakeContext({
+    const { ctx, routes: captured, registrations: capturedRegistrations } = fakeContext({
       workspaceRegistry: { list: () => [{ path: root, updatedAt: new Date().toISOString() }] },
     })
     apply(ctx)
     routes = captured
+    registrations = capturedRegistrations
   })
   after(async () => {
     await fsp.rm(root, { recursive: true, force: true })
@@ -94,6 +107,21 @@ describe('simple-search routes', () => {
     const { status, body } = await call(routes.get('/dsh-simple-search/version'), '/dsh-simple-search/version')
     assert.equal(status, 200)
     assert.equal(body.value.version, manifest.version)
+  })
+
+  it('requires host admission for every route', () => {
+    assert.ok(inject.includes('webServer'))
+    assert.ok(inject.includes('connection'))
+    assert.equal(registrations.length, 3)
+    for (const route of registrations) {
+      assert.equal(route.kind, 'exact')
+      assert.equal(route.auth, 'required')
+    }
+    assert.deepEqual(registrations.map((route) => route.path).sort(), [
+      '/dsh-simple-search/conversation',
+      '/dsh-simple-search/search',
+      '/dsh-simple-search/version',
+    ])
   })
 
   it('searches the most recently updated workspace and reports the root', async () => {
@@ -134,19 +162,6 @@ describe('simple-search routes', () => {
     assert.ok(body.value.textFileCount >= 2)
   })
 
-  it('rejects a cross-site request and a foreign Origin', async () => {
-    const handler = routes.get('/dsh-simple-search/search')
-    const crossSite = await call(handler, '/dsh-simple-search/search?q=needle', {
-      host: '127.0.0.1:3080', 'sec-fetch-site': 'cross-site',
-    })
-    assert.equal(crossSite.status, 403)
-    assert.equal(crossSite.body.error.code, 'forbidden')
-    const foreign = await call(handler, '/dsh-simple-search/search?q=needle', {
-      host: '127.0.0.1:3080', origin: 'https://evil.example',
-    })
-    assert.equal(foreign.status, 403)
-  })
-
   it('refuses a root outside every registered workspace', async () => {
     const outside = await fsp.mkdtemp(nodePath.join(os.tmpdir(), 'ss-outside-'))
     try {
@@ -161,49 +176,58 @@ describe('simple-search routes', () => {
     }
   })
 
-  it('refuses search when host authentication is unavailable', async () => {
+  it('fails closed on missing Peer before checking method policy', async () => {
     const { ctx, routes: captured } = fakeContext({
       workspaceRegistry: { list: () => [{ path: root, updatedAt: new Date().toISOString() }] },
-      connection: undefined,
     })
     apply(ctx)
-    const handler = captured.get('/dsh-simple-search/search')
-    const { status, body } = await call(handler, '/dsh-simple-search/search?q=needle')
-    assert.equal(status, 503)
-    assert.equal(body.ok, false)
-    assert.equal(body.error.code, 'auth-unavailable')
-    assert.equal(body.value, undefined)
+    // POST without a Peer must also get 503: admission is checked before the
+    // method policy, so an unadmitted caller learns nothing about the route.
+    for (const [path, url] of PROTECTED_ROUTES) {
+      for (const method of ['GET', 'POST']) {
+        for (const peer of [undefined, null]) {
+          const { status, body } = await call(captured.get(path), url, undefined, { method, peer })
+          assert.equal(status, 503, `${path} ${method} without Peer`)
+          assert.equal(body.ok, false)
+          assert.equal(body.error.code, 'auth-unavailable')
+          assert.equal(body.value, undefined)
+        }
+      }
+    }
   })
 
-  it('refuses the version route too when host authentication is unavailable', async () => {
+  it('refuses a Peer that is not the owner', async () => {
     const { ctx, routes: captured } = fakeContext({
-      workspaceRegistry: { list: () => [{ path: root }] },
-      connection: null,
+      workspaceRegistry: { list: () => [{ path: root, updatedAt: new Date().toISOString() }] },
     })
     apply(ctx)
-    const { status } = await call(captured.get('/dsh-simple-search/version'), '/dsh-simple-search/version')
-    assert.equal(status, 503)
+    for (const [path, url] of PROTECTED_ROUTES) {
+      const { status, body } = await call(
+        captured.get(path),
+        url,
+        undefined,
+        { peer: { principal: { kind: 'viewer' } } },
+      )
+      assert.equal(status, 403, path)
+      assert.equal(body.error.code, 'forbidden')
+    }
   })
 
-  it('passes through the host authentication rejection', async () => {
+  it('rejects non-GET requests on the read-only routes', async () => {
     const { ctx, routes: captured } = fakeContext({
-      workspaceRegistry: { list: () => [{ path: root }] },
-      connection: { requestRejection: () => 401 },
+      workspaceRegistry: { list: () => [{ path: root, updatedAt: new Date().toISOString() }] },
     })
     apply(ctx)
-    const { status, body } = await call(captured.get('/dsh-simple-search/search'), '/dsh-simple-search/search?q=needle')
-    assert.equal(status, 401)
-    assert.equal(body.error.code, 'forbidden')
-  })
-
-  it('treats a throwing authentication check as a refusal', async () => {
-    const { ctx, routes: captured } = fakeContext({
-      workspaceRegistry: { list: () => [{ path: root }] },
-      connection: { requestRejection: () => { throw new Error('auth down') } },
-    })
-    apply(ctx)
-    const { status } = await call(captured.get('/dsh-simple-search/search'), '/dsh-simple-search/search?q=needle')
-    assert.equal(status, 403)
+    for (const [path, url] of PROTECTED_ROUTES) {
+      const { status, body } = await call(
+        captured.get(path),
+        url,
+        undefined,
+        { method: 'POST' },
+      )
+      assert.equal(status, 403, path)
+      assert.equal(body.error.code, 'forbidden')
+    }
   })
 
   it('reports an empty query as an invalid pattern', async () => {
@@ -240,30 +264,46 @@ describe('conversation route', () => {
   }
 
   /**
+   * Build one live SessionObservation fixture whose data exposes the
+   * non-deprecated readEvents() range reader.
+   * @param {object[]} events - events backing the observation.
+   * @param {number} cursor - last observed seq.
+   * @param {() => void} [onDispose] - lease release hook.
+   * @returns {object} observation fixture.
+   */
+  function makeObservation(events, cursor, onDispose = () => {}) {
+    return {
+      source: 'live',
+      header: { id: 'session-route', cwd: '/tmp/route' },
+      inheritedEventCount: 0,
+      cursor,
+      data: {
+        readEvents: async (fromSeq = 0, toSeqExclusive = events.length) => events.slice(fromSeq, toSeqExclusive),
+      },
+      [Symbol.dispose]() { onDispose() },
+    }
+  }
+
+  /**
    * Mount the routes with a fake session-query service.
-   * @param {{sessionQuery?: object, connection?: unknown}} [options] - service overrides.
-   * @returns {{routes: Map<string, Function>, calls: string[], disposed: number}} context pieces.
+   * @param {{sessionQuery?: object}} [options] - service overrides.
+   * @returns {{routes: Map<string, Function>, registrations: object[], calls: string[], observedOptions: object[], disposed: () => number}} context pieces.
    */
   function conversationContext(options = {}) {
     const calls = []
+    const observedOptions = []
     let disposed = 0
-    const observation = {
-      header: { id: 'session-route', cwd: '/tmp/route' },
-      events: conversationEvents(),
-      cursor: 5,
-      [Symbol.dispose]() { disposed += 1 },
-    }
+    const observation = makeObservation(conversationEvents(), 5, () => { disposed += 1 })
     const sessionQuery = options.sessionQuery ?? {
-      observeSession: async (sessionId) => {
+      observeSession: async (sessionId, readOptions) => {
         calls.push(sessionId)
+        observedOptions.push(readOptions)
         return observation
       },
     }
-    const services = { sessionQuery }
-    if (Object.hasOwn(options, 'connection')) services.connection = options.connection
-    const { ctx, routes } = fakeContext(services)
+    const { ctx, routes, registrations } = fakeContext({ sessionQuery })
     apply(ctx)
-    return { routes, calls, disposed: () => disposed }
+    return { routes, registrations, calls, observedOptions, disposed: () => disposed }
   }
 
   it('returns only human prompts and assistant text for one session', async () => {
@@ -295,17 +335,13 @@ describe('conversation route', () => {
   it('re-extracts after the log cursor advances', async () => {
     const events = conversationEvents()
     let cursor = 5
+    const sessionId = 'session-reextract'
     const { routes } = conversationContext({
       sessionQuery: {
-        observeSession: async () => ({
-          header: { id: 'session-route', cwd: '/tmp/route' },
-          events,
-          cursor,
-          [Symbol.dispose]() {},
-        }),
+        observeSession: async () => makeObservation(events, cursor),
       },
     })
-    const url = '/dsh-simple-search/conversation?sessionId=session-route&q=needle'
+    const url = `/dsh-simple-search/conversation?sessionId=${sessionId}&q=needle`
     const first = await call(routes.get('/dsh-simple-search/conversation'), url)
     assert.equal(first.body.value.matchCount, 2)
     events.push({
@@ -392,13 +428,126 @@ describe('conversation route', () => {
     assert.equal(body.error.code, 'timeout')
   })
 
-  it('keeps the trust fence in front of the conversation route', async () => {
-    const { routes } = conversationContext({ connection: undefined })
+  it('observes with projections disabled and an abort signal', async () => {
+    const { routes, observedOptions } = conversationContext()
+    const { status } = await call(
+      routes.get('/dsh-simple-search/conversation'),
+      '/dsh-simple-search/conversation?sessionId=session-route&q=needle',
+    )
+    assert.equal(status, 200)
+    assert.equal(observedOptions.length, 1)
+    assert.equal(observedOptions[0].projectionMode, 'none')
+    assert.ok(observedOptions[0].signal instanceof AbortSignal)
+  })
+
+  it('reports an aborted observation as a gateway timeout', async () => {
+    const aborted = new Error('observation was aborted')
+    aborted.code = 'SESSION_QUERY_ABORTED'
+    const { routes } = conversationContext({
+      sessionQuery: { observeSession: async () => { throw aborted } },
+    })
+    const { status, body } = await call(
+      routes.get('/dsh-simple-search/conversation'),
+      '/dsh-simple-search/conversation?sessionId=session-route&q=needle',
+    )
+    assert.equal(status, 504)
+    assert.equal(body.error.code, 'timeout')
+  })
+
+  it('reports a persistence failure as unavailable', async () => {
+    const failed = new Error('no SessionData provider')
+    failed.code = 'SESSION_QUERY_PERSISTENCE_FAILED'
+    const { routes } = conversationContext({
+      sessionQuery: { observeSession: async () => { throw failed } },
+    })
     const { status, body } = await call(
       routes.get('/dsh-simple-search/conversation'),
       '/dsh-simple-search/conversation?sessionId=session-route&q=needle',
     )
     assert.equal(status, 503)
-    assert.equal(body.error.code, 'auth-unavailable')
+    assert.equal(body.error.code, 'unavailable')
+  })
+
+  it('maps an event-read failure and still releases the observation', async () => {
+    let disposed = 0
+    const failure = new Error('session data unavailable')
+    failure.code = 'SESSION_QUERY_PERSISTENCE_FAILED'
+    const { routes } = conversationContext({
+      sessionQuery: {
+        observeSession: async () => ({
+          source: 'live',
+          header: { id: 'session-route', cwd: '/tmp/route' },
+          inheritedEventCount: 0,
+          cursor: 5,
+          data: { readEvents: async () => { throw failure } },
+          [Symbol.dispose]() { disposed += 1 },
+        }),
+      },
+    })
+    const { status, body } = await call(
+      routes.get('/dsh-simple-search/conversation'),
+      '/dsh-simple-search/conversation?sessionId=session-read-failure&q=needle',
+    )
+    assert.equal(status, 503)
+    assert.equal(body.error.code, 'unavailable')
+    assert.equal(disposed, 1)
+  })
+
+  it('reports an observation without event data as unavailable', async () => {
+    const { routes } = conversationContext({
+      sessionQuery: {
+        observeSession: async () => ({
+          source: 'live',
+          header: { id: 'session-route', cwd: '/tmp/route' },
+          inheritedEventCount: 0,
+          cursor: 5,
+          [Symbol.dispose]() {},
+        }),
+      },
+    })
+    const { status, body } = await call(
+      routes.get('/dsh-simple-search/conversation'),
+      '/dsh-simple-search/conversation?sessionId=session-no-data&q=needle',
+    )
+    assert.equal(status, 503)
+    assert.equal(body.error.code, 'unavailable')
+  })
+
+  it('releases the observation when matching throws', async () => {
+    const { routes, disposed } = conversationContext()
+    const { status, body } = await call(
+      routes.get('/dsh-simple-search/conversation'),
+      '/dsh-simple-search/conversation?sessionId=session-match-error&q=(&regex=1',
+    )
+    assert.equal(status, 400)
+    assert.equal(body.error.code, 'invalid-pattern')
+    assert.equal(disposed(), 1)
+  })
+
+  it('fails closed without an admitted owner Peer on the conversation route', async () => {
+    const { routes } = conversationContext()
+    const missing = await call(
+      routes.get('/dsh-simple-search/conversation'),
+      '/dsh-simple-search/conversation?sessionId=session-route&q=needle',
+      undefined,
+      { peer: undefined },
+    )
+    assert.equal(missing.status, 503)
+    assert.equal(missing.body.error.code, 'auth-unavailable')
+    const nonOwner = await call(
+      routes.get('/dsh-simple-search/conversation'),
+      '/dsh-simple-search/conversation?sessionId=session-route&q=needle',
+      undefined,
+      { peer: { principal: { kind: 'viewer' } } },
+    )
+    assert.equal(nonOwner.status, 403)
+    assert.equal(nonOwner.body.error.code, 'forbidden')
+  })
+
+  it('registers the conversation route behind required admission', () => {
+    const { routes, registrations } = conversationContext()
+    const route = registrations.find((candidate) => candidate.path === '/dsh-simple-search/conversation')
+    assert.equal(route.auth, 'required')
+    assert.ok(routes.has('/dsh-simple-search/conversation'))
   })
 })

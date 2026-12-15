@@ -13,13 +13,13 @@ description: "Use before claiming dsh-simple-search work is done, committing, pu
 |---|---|---|
 | 搜索核心 | `node --test tests/search.test.mjs` | 涉及上限或排序时补边界用例 |
 | 会话提取与匹配 | `node --test tests/conversation.test.mjs` | 涉及思考/工具过滤时补事件样本 |
-| 路由、鉴权、目录解析、会话读取 | `node --test tests/route.test.mjs` | `npm run check:auth` |
+| 路由、准入/owner 防线、目录解析、会话读取 | `node --test tests/route.test.mjs` | `npm run check:auth` + 真实 DSH 准入检查 |
 | 浏览器端 / 范围切换 / 外观 | `node --test tests/client.test.mjs` | 刷新页面人工检查 |
-| 清单、locale、图标 | `npm run check:pack` | 重装后检查插件详情页 |
-| 版本号 | `npm test` 中的 `reports the package version` | `curl /version` |
+| 清单、locale、图标 | `npm run check:pack` | recomposition 后刷新检查插件详情页 |
+| 版本号 | `npm test` 中的 `reports the package version` | 已认证页面请求 `/dsh-simple-search/version` |
 | 文档 / 脚本 | 受影响的命令 | 确认链接有效、命令可直接执行 |
 
-不确定影响面时直接跑 `npm run check`，它涵盖语法检查、全部单测、鉴权集成和打包清单，是提交前的统一入口。
+不确定影响面时直接跑 `npm run check`，它涵盖语法检查、全部单测、路由准入契约和打包清单，是提交前的统一入口。
 
 ## 2. 必跑检查
 
@@ -30,7 +30,7 @@ npm run check
 预期结果：
 
 - 单元测试全部通过（包含版本号检查与会话提取核心，具体数量以实际输出为准）。
-- 鉴权集成检查输出 `6/6 scenarios matched`，退出码为 `0`。
+- 路由准入契约检查输出 `6/6 scenarios matched`，退出码为 `0`。
 - `npm pack --dry-run` 只包含预期发布文件，不夹带 `tests/`、`scripts/`、`docs/` 或 `*.tgz`。
 
 必要时可单独复核：
@@ -40,7 +40,7 @@ npm run check:auth
 curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:3080/dsh-simple-search/version'
 ```
 
-返回 `401` 说明路由已注册但未携带页面 cookie，属正常现象；返回 `404` 说明路由未注册或前缀不一致。
+未认证 `curl` 返回 `401` 说明宿主路由已注册并按 `auth:'required'` 拒绝，属正常现象；返回 `404` 说明路由未注册或前缀不一致。再在已登录页面请求同一路径，必须返回 200 JSON（版本号与 `package.json` 一致）；只看到 401 不能证明插件 handler 正常。
 
 ## 3. 人工检查清单
 
@@ -64,8 +64,8 @@ curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:3080/dsh-simple-searc
 
 ```text
 已验证：
-- npm run check — 单测全绿，auth 6/6，pack 12 个文件
-- /dsh-simple-search/version 返回 `<version>`（与 package.json 一致）
+- npm run check — 单测全绿，路由准入检查 6/6，pack 12 个文件
+- 已登录页面请求 /dsh-simple-search/version 返回 `<version>`（与 package.json 一致；未认证 curl 为宿主 401）
 
 待验证：
 - 浏览器面板交互与外观卡视觉效果（需用户刷新后确认）
@@ -76,8 +76,9 @@ curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:3080/dsh-simple-searc
 
 汇报原则：
 
-- 不要把「路由返回 401」写成「插件已正常运行」，401 只说明路由存在。
-- 不要把「`install_bundle` 返回 applied」写成「交互已通过」。
+- 不要把「未认证路由返回 401」写成「插件已正常运行」，401 只说明宿主路由存在并执行了准入。
+- 不要把「`install_bundle` / `set_plugin` 返回 applied」写成「交互已通过」。
+- 不要把 `npm run check` 通过写成「DSH 宿主准入已通过」；宿主 401/403/503 需在真实 DSH 中验证。
 - 不要把「单测通过」写成「视觉效果已通过」。
 - 不隐瞒失败的命令或跳过的检查项。
 

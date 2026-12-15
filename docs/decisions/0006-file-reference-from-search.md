@@ -20,7 +20,7 @@ Date: 2026-11-23
 ## 影响
 
 - 输入框的 `Shift+Enter` 换行及其他快捷键完全不受影响，面板关闭后无残留事件监听。
-- 依赖 DSH 0.2.x 的公开会话输入契约（`inputActions` 与 `conversation.input.for`），不直接操作输入框 DOM；`package.json` 中 `engines.dsh` 的上界 `<0.3.0` 即为此契约边界。
+- 最初基于 DSH 0.2.x 的公开会话输入契约（`inputActions` 与 `conversation.input.for`），不直接操作输入框 DOM，`package.json` 中曾设 `engines.dsh` 上界 `<0.3.0`；2.0.0 升级至 `^0.3.0-rc.2` 后该输入契约仍保持兼容。
 - 桥接组件作为 `conversation.input.overlay` 列表插槽的一个节点，自身渲染 `null`，不影响输入框布局；卸载时按会话 ID 清理映射，避免串用旧会话的 actions。
 - 含空白字符的路径写作 `@"path"`；路径包含控制字符或引号而无法安全表示时，直接回退复制。
 - 文本命中插入的也是文件引用（`@path`），不带行号——DSH 的文件引用语法没有行号字段。

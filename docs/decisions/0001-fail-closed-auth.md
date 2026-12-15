@@ -1,6 +1,6 @@
 # 0001 路由鉴权默认拒绝（fail-closed）
 
-Status: accepted
+Status: superseded by [0007](0007-route-admission-owner-peer.md)
 Date: 2026-11-19
 
 ## 背景

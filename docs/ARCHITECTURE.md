@@ -18,7 +18,8 @@ DSH Web 页面
 │         /dsh-simple-search/search
 │         /dsh-simple-search/conversation
 └── index.js（Node 服务端）
-    ├── 鉴权与同源拦截（Host 解析、sec-fetch-site、Origin、connection.requestRejection）
+    ├── WebServer 路由准入（auth:'required' → Connection 来源校验与凭据认证）
+    ├── owner Peer / GET 防线（缺少 Peer → 503；非 owner 或非 GET → 403）
     ├── resolveRoot（会话 cwd / 显式 root / 最近工作区）
     ├── searchWorkspace（search.js）
     │     ├── rg（优先）
@@ -34,12 +35,12 @@ DSH Web 页面
 
 | 文件 | 对外契约 | 职责边界 |
 |---|---|---|
-| `index.js` | 导出 `name`、`inject=['webServer','connection']`、`apply(ctx)`；注册三条精确路由；返回 `{ok,value}` 或 `{ok:false,error:{code,message}}` | 不实现搜索或提取算法，不碰 DOM |
+| `index.js` | 导出 `name`、`inject=['webServer','connection']`、`apply(ctx)`；注册三条 `auth:'required'` 精确路由；handler 校验宿主传入的 `Peer`（仅放行 owner 与 GET）；返回 `{ok,value}` 或 `{ok:false,error:{code,message}}` | 不实现搜索或提取算法，不碰 DOM；不重复实现 Host/Origin 或凭据校验 |
 | `search.js` | 导出上限常量、`SearchError`、匹配/排序/引擎函数及 `searchWorkspace(request)` | 不依赖 `ctx`、HTTP 或浏览器；不把 `process.cwd()` 当默认目录 |
 | `conversation.js` | 导出 `MAX_CONVERSATION_*`、`conversationDocuments(events)`、`matchConversation(extracted, request)`、`searchConversation(events, request)` | 纯函数模块；不依赖 `ctx`、HTTP 或文件系统 |
 | `client.js` | 通过 `__ModuleLoader__.load({id:'dsh-simple-search', factory})` 注册 `shell.overlay`、`conversation.input.overlay` 桥接与 `plugins.bundle.config`；`inject=['slots','locale']` | 不处理服务端鉴权、不直接读文件系统；会话标题只读已加载快照；消息定位只读 Chat 锚点，不改 Chat DOM；`@` 引用走会话公开输入接口，不直接改输入框 DOM |
 | `tests/*.mjs` | 基于 `node:test` 的行为测试（规范见 `tests/AGENTS.md`） | 不依赖真实浏览器或运行中的 DSH |
-| `scripts/verify-auth-fence.mjs` | 基于临时本地 HTTP 服务的 6 场景鉴权集成测试 | 不依赖运行中的 DSH |
+| `scripts/verify-auth-fence.mjs` | 基于临时本地 HTTP 服务的 6 场景路由准入契约与只读权限检查 | 不依赖运行中的 DSH；不替代 DSH 宿主自身的准入测试 |
 
 ## 核心请求流程
 
@@ -48,7 +49,7 @@ DSH Web 页面
 1. 双击 `Shift` 呼出面板，默认进入「工作区文件」范围。
 2. 输入经防抖后拼接查询参数：`q`、`mode=text|files|all`、`regex=1`、`case=1`、`limit=300`（前端常量 `RESULT_LIMIT`），有当前会话时附带 `sessionId`。
 3. 以相对路径发起 `fetch`，并用 `AbortController` 取消尚未完成的旧请求。
-4. 服务端 `fence` 按顺序校验：`Host` 可解析 → `sec-fetch-site` 非 `cross-site` → `Origin` 与 `Host` 同源 → `connection` 存在且具备 `requestRejection` 方法 → 调用 `requestRejection` 校验 Host 权威与登录态 → 拒绝非回环的非 GET 请求。
+4. DSH WebServer 按 `auth:'required'` 执行路由准入：Connection 校验 Host/Origin/跨站来源与登录凭据，拒绝时直接返回 401/403/503 纯文本；准入通过后把 `Peer` 传给 handler。handler 的 fail-closed 防线先校验 Peer 存在性与 owner 身份，再校验 GET：缺少 Peer → 503，非 owner → 403，非 GET（owner）→ 403，因此未准入的 POST 也先得到 503，不暴露只读方法策略。
 5. `resolveRoot` 确定搜索根目录（规则见下节）。
 6. `searchWorkspace` 按模式执行：
    - `text`：优先调用 ripgrep，不可用时回退到有界 Node.js 遍历。
@@ -60,17 +61,17 @@ DSH Web 页面
 
 1. 前端从 `ctx.sessions.list` 确定当前主视图会话：优先取 `uiSession.adapter.current`，其次 `retainedBy.mainView > 0`，最后回退到 `better-sidebar` 的 `sessionId`。
 2. 输入防抖后请求 `/dsh-simple-search/conversation?sessionId=…&q=…&case=…&regex=…&limit=…`，切换范围或关闭面板时立即中止请求。
-3. 服务端复用同一套 `fence`，校验 `q`（非空且 ≤300 字符）与 `sessionId` 白名单后，调用 `ctx.sessionQuery.observeSession(sessionId, {projectionMode:'none', signal: 8s})`。
+3. 服务端复用同一套 WebServer 准入与 owner Peer 防线，校验 `q`（非空且 ≤300 字符）与 `sessionId` 白名单后，调用 `ctx.sessionQuery.observeSession(sessionId, {projectionMode:'none', signal: 8s})`，并通过 `observation.data.readEvents(0, cursor + 1)` 读取观察快照（不读取已弃用的 `observation.events`）。
 4. `conversationDocuments` 只保留 `user/message` 中 `source.kind === 'user'` 的用户发言，以及 `assistant/message` 的 `text` 块；思考过程（`reasoning`）、工具调用与结果、系统/开发者消息及合成上下文全部丢弃。
-5. 提取结果在服务端内存中按日志 `cursor` 缓存（最多保留 3 个会话），仅当日志追加导致 `cursor` 变化时才重新提取。
-6. `matchConversation` 按时间倒序（最新消息优先）匹配并生成单行摘录，包装后返回。
+5. 提取结果在服务端内存中按日志 `cursor` 缓存（最多保留 3 个会话）；`cursor` 未变化时直接复用缓存，只有日志追加导致 `cursor` 变化时才重新读取事件并提取。
+6. `matchConversation` 按时间倒序（最新消息优先）匹配并生成单行摘录，包装后返回。观察失败映射为稳定错误：超时/中止 → `504 timeout`，不存在 → `404 not-found`，存储/`sessionData` 失败 → `503 unavailable`，其余 → `500 internal`。
 
 ### 3. 面板内 `Alt+Enter` 插入 `@` 引用
 
 1. 搜索框聚焦时，面板的 `onPanelKeyDown` 捕获 `Alt+Enter`；仅对文件名行和文本命中行生效，其他行不处理也不拦截默认行为。
 2. 目标会话取当前主视图会话（`currentSessionId`）。光标位置由会话级桥接组件（挂载在 `conversation.input.overlay`）通过 `inputActions.captureInsertion()` 提供并存入模块级 `Map`；面板打开期间输入框失焦，`captureInsertion` 会返回最近一次选区或文档末尾，并携带当前 `draftRev`。
 3. 通过 `ctx.get('sessions').scope(id)` 和 `ctx.get('conversation').input.for(scope)` 获取 `SessionInput`，调用 `insertReference({source:'reference', ref:'@path', appearance:'file', clipboardText:'@path'}, span)`；成功后关闭面板并重新聚焦输入框。
-4. 含空白字符的路径写作 `@"path"`；若路径含控制字符或引号无法安全表示，或当前无会话、草稿冻结、旧版 DSH 缺少该接口，则回退为复制 `@path` 文本并给出提示。
+4. 含空白字符的路径写作 `@"path"`；若路径含控制字符或引号无法安全表示，或当前无会话、草稿冻结、宿主未提供该接口，则回退为复制 `@path` 文本并给出提示。
 5. 该快捷键仅绑定在面板挂载期间（不注册全局 `window` 监听，不接管输入框），不影响输入框的 `Shift+Enter` 换行；面板内单行搜索框没有换行语义，`Shift+Enter` 与 `Enter` 行为一致。
 6. 文本命中插入的同样是文件引用（`@path`），不含行号，因为 DSH 文件引用语法本身不支持行号字段。
 
@@ -215,23 +216,26 @@ ripgrep 调用的关键参数：
 { "ok": false, "error": { "code": "denied", "message": "只能搜索已注册工作区内的目录" } }
 ```
 
+宿主的准入拒绝不经过插件响应包装，直接返回纯文本 401/403/503 并带 `Cache-Control: no-store`；下表是插件 handler 自身返回的 JSON 错误。
+
+Peer 存在性、owner 身份与 GET 方法按此顺序校验：未准入的 POST 请求同样先返回 `503 auth-unavailable`，不暴露方法策略。
+
 | HTTP 状态码 | `code` | 触发条件 |
 |---|---|---|
 | 400 | `invalid-pattern` | 空查询、超过 300 字符或非法正则 |
-| 401 | `forbidden` | `connection.requestRejection` 返回 401 |
-| 403 | `forbidden` | 跨站请求、异源 `Origin`、鉴权检查抛错、非回环非 GET 请求 |
+| 403 | `forbidden` | 非 GET 请求，或准入 Peer 的 `principal.kind` 不是 `owner` |
 | 403 | `denied` | 显式 `root` 越界，或 ripgrep 不可用/启动失败 |
 | 404 | `not-found` | 会话不存在或尚未落盘 |
 | 422 | `bad-root` | 目录不存在，或当前无可用工作区 |
 | 422 | `bad-session` | 缺少 `sessionId` 或格式不合法 |
-| 500 | `internal` | 未归类异常（含会话日志损坏） |
-| 503 | `auth-unavailable` | 缺少 `connection` 服务或缺少 `requestRejection` 方法 |
-| 503 | `unavailable` | 宿主未挂载 `sessionQuery` 服务 |
-| 504 | `timeout` | 读取会话日志超过 8 秒 |
+| 500 | `internal` | 未归类异常（含会话日志损坏或匹配阶段异常） |
+| 503 | `auth-unavailable` | handler 未收到已准入的 Peer（宿主准入缺失时的 fail-closed 兜底） |
+| 503 | `unavailable` | 宿主未挂载 `sessionQuery`、观察缺少事件读取能力，或 `SESSION_QUERY_PERSISTENCE_FAILED`（缺少会话数据 provider/存储不可用） |
+| 504 | `timeout` | 读取会话日志超时或观察被中止（`TimeoutError`/`AbortError`/`SESSION_QUERY_ABORTED`） |
 
 ## 核心约束
 
-- 鉴权默认拒绝（fail-closed）：任何无法确认调用者身份的分支一律拒绝，绝不放行。
+- 鉴权默认拒绝（fail-closed）：三条路由声明 `auth:'required'`，宿主负责来源与凭据准入；handler 先校验 owner Peer、再校验 GET，任何无法确认调用者身份的分支一律拒绝，绝不放行。
 - 搜索根目录只来自当前会话或已注册工作区，显式 `root` 必须做二次边界校验。
 - 所有路由只读，不提供写文件、改工作区或执行命令的能力。
 - 插件标识（见 `AGENTS.md`）多处联动，改动路由前缀时必须同步客户端、patch、loader ID 和 slot key。
@@ -244,9 +248,9 @@ ripgrep 调用的关键参数：
 |---|---|---|
 | 搜索核心 | 直接 import `search.js` + 真实临时目录 | ripgrep 解析、匹配编译、排序、上限、回退遍历 |
 | 会话核心 | 直接 import `conversation.js` + 事件样本 | 提取规则、思考/工具过滤、正则、摘录、上限、排序 |
-| 服务端路由 | `apply()` + mock `webServer`/`effect`/`get` 直接调用 handler | 鉴权拦截、目录解析、会话读取、响应格式、错误映射 |
+| 服务端路由 | `apply()` + mock `webServer`/`effect`/`get`，传入/省略 Peer 直接调用 handler | 路由 `auth:'required'` 声明、缺 Peer/非 owner/非 GET 拒绝、目录解析、会话读取、响应格式、错误映射 |
 | 浏览器端 | `vm.runInNewContext(client.js)` + mock React / `localStorage` | 注册、外观偏好、主题跟随、范围切换、标题匹配、`@` 引用插入与复制回退 |
-| 鉴权集成 | 临时本地 HTTP 服务 + 6 种 `connection` 场景 | 缺服务、`null`、抛错、拒绝透传、放行、跨站 |
+| 鉴权契约 | 临时本地 HTTP 服务 + 测试 Peer 注入 | 三条路由 required 声明、owner 放行、缺少 Peer、非 owner、非 GET、root 越界 |
 
 ## 非目标
 

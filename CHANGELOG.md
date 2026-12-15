@@ -6,6 +6,31 @@
 
 [English](CHANGELOG.en.md)
 
+## [2.0.0] - 2026-12-15
+
+### 兼容性（破坏性）
+
+- **适配 DSH 0.3.0-rc.2**：`engines.dsh` 调整为 `^0.3.0-rc.2`，`engines.node`
+  要求 `^24.22.3 || >=26.13.1`；不再支持 DSH 0.2.x（DSH 0.2.x 用户请继续使用
+  `v1.4.0`）。
+- **路由鉴权迁移至宿主准入**：DSH 0.3 移除了 `connection.requestRejection`。
+  三条路由现改为声明 WebServer `auth: 'required'`，由宿主 `connection` 统一
+  处理来源与登录凭据校验（未认证、跨站与认证不可用由宿主直接返回 401/403/503）；
+  插件 handler 仅放行 owner 身份的 GET 请求（缺少 Peer 返回 `503 auth-unavailable`，
+  非 owner 或非 GET 返回 `403 forbidden`）。
+
+### 变更
+
+- 移除插件自建的 Host/Origin 校验逻辑，统一交由 DSH 宿主层处理。
+- handler 按「Peer 存在性 → owner 身份 → GET 方法」顺序校验：未准入的 POST 请求同样先返回 `503 auth-unavailable`，不暴露只读方法策略。
+- 会话内容搜索细分观察失败的错误映射：超时或被中止映射为 `504 timeout`，会话
+  存储不可用映射为 `503 unavailable`。
+- 会话事件读取改用非弃用的 `observation.data.readEvents(0, cursor + 1)`，提取缓存以观察 `cursor` 为键，移除对已弃用 `SessionObservation.events` 的依赖。
+- 搜索结果与会话摘录的等宽字体改用 DSH 主题变量 `--ds-font-family-code`（原
+  `--dsw-font-family-mono` 在 DSH 中不存在）。
+- 路由测试覆盖全部三条路由的缺 Peer、非 owner 与非 GET 场景；`scripts/verify-auth-fence.mjs` 同时校验期望路由集与实际注册路由一致，以对齐 DSH 0.3 的路由准入与测试约定。
+- CI 矩阵覆盖 Node `^24.22.3` 与 Node 26，同步更新安全说明、ADR 0007 与开发文档。
+
 ## [1.4.0] - 2026-11-23
 
 ### 新增
